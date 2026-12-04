@@ -1,0 +1,15 @@
+version: "3.9"
+services:
+  vulnerable-app:
+    build:
+      context: ./vulnerable-app
+    container_name: lab08-vulnerable-app
+    ports:
+      # 8080 на машине занят другим контейнером, его не останавливал.
+      # Наружу только петля. Внутри контейнера приложение слушает 8080.
+      - "127.0.0.1:18081:8080"
+    restart: "no"
+
+networks:
+  default:
+    name: lab08-net
