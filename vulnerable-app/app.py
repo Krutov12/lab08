@@ -1,15 +1,31 @@
-from flask import (
-    Flask,
-    request,
-    make_response,
-    render_template_string,
-    redirect,
-    url_for,
-)
-import sqlite3
+import html
 import os
+import sqlite3
+
+from flask import Flask, abort, request, session
+from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.serving import WSGIRequestHandler
+
+class StripServer:
+    def __init__(self, wsgi):
+        self.wsgi = wsgi
+
+    def __call__(self, environ, start_response):
+        def start(status, headers, exc_info=None):
+            headers = [(k, v) for k, v in headers if k.lower() != "server"]
+            return start_response(status, headers, exc_info)
+
+        return self.wsgi(environ, start)
+
 
 app = Flask(__name__)
+app.wsgi_app = StripServer(app.wsgi_app)
+app.secret_key = os.environ.get("APP_SECRET_KEY") or os.urandom(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE="Lax",
+    SESSION_COOKIE_SECURE=False,
+)
 
 DB_PATH = os.environ.get("APP_DB_PATH", "app.db")
 
@@ -22,196 +38,144 @@ def init_db():
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             username TEXT,
-            password TEXT,
+            password_hash TEXT,
             role TEXT
         )
         """
     )
-    cur.execute("DELETE FROM users")
-    cur.execute(
-        "INSERT INTO users (username, password, role) VALUES ('admin', 'admin123', 'admin')"
-    )
-    cur.execute(
-        "INSERT INTO users (username, password, role) VALUES ('user', 'user123', 'user')"
-    )
+    admin_pw = os.environ.get("APP_ADMIN_PASSWORD")
+    if admin_pw:
+        cur.execute(
+            "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+            ("admin", generate_password_hash(admin_pw), "admin"),
+        )
     conn.commit()
     conn.close()
 
 
+@app.after_request
+def security_headers(resp):
+    resp.headers["X-Content-Type-Options"] = "nosniff"
+    resp.headers["X-Frame-Options"] = "DENY"
+    resp.headers["Content-Security-Policy"] = (
+        "default-src 'self'; script-src 'self'; style-src 'self'; "
+        "img-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+    )
+    resp.headers["Referrer-Policy"] = "no-referrer"
+    resp.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
+    resp.headers["Cross-Origin-Opener-Policy"] = "same-origin"
+    resp.headers["Cross-Origin-Resource-Policy"] = "same-origin"
+    resp.headers["Cross-Origin-Embedder-Policy"] = "require-corp"
+    resp.headers["Cache-Control"] = "no-store"
+    resp.headers.pop("Server", None)
+    return resp
+
+
 @app.route("/")
 def index():
-    html = """
-    <h1>Vulnerable DAST Demo App</h1>
-    <p>Пример уязвимого приложения для лабораторной по DAST.</p>
+    return """
+    <h1>DAST Demo App</h1>
     <ul>
-      <li><a href="/echo?msg=Hello">Reflected XSS / echo</a></li>
-      <li><a href="/search?username=admin">SQL Injection / search</a></li>
-      <li><a href="/login">Небезопасный логин</a></li>
-      <li><a href="/profile">Профиль (зависит от cookie)</a></li>
-      <li><a href="/admin">«Админка» без нормальной авторизации</a></li>
-      <li><a href="/files/">Directory listing</a></li>
+      <li><a href="/echo?msg=Hello">echo</a></li>
+      <li><a href="/search">search</a></li>
+      <li><a href="/login">login</a></li>
+      <li><a href="/profile">profile</a></li>
+      <li><a href="/admin">admin</a></li>
     </ul>
     """
-    resp = make_response(html)
-    resp.set_cookie("session", "guest-session-id")
-    return resp
 
 
 @app.route("/echo")
 def echo():
-    msg = request.args.get("msg", "")
-    template = """
-    <h2>Echo</h2>
-    <p>Сообщение: {msg}</p>
-    <p>Попробуйте передать что-нибудь вроде: <code>&lt;script&gt;alert('XSS')&lt;/script&gt;</code></p>
-    <a href="/">Назад</a>
-    """.format(msg=msg)
-    return render_template_string(template)
+    msg = html.escape(request.args.get("msg", ""))
+    return f"<h2>Echo</h2><p>Сообщение: {msg}</p><a href='/'>Назад</a>"
 
 
-@app.route("/search")
+@app.route("/search", methods=["GET", "POST"])
 def search():
-    username = request.args.get("username", "")
+    if request.method == "GET":
+        return """
+        <h2>Поиск пользователя</h2>
+        <form method="post">
+          <label>Username: <input type="text" name="username"></label>
+          <button type="submit">Найти</button>
+        </form>
+        <a href="/">Назад</a>
+        """
+    username = request.form.get("username", "")
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-    query = f"SELECT id, username, role FROM users WHERE username = '{username}'"  # nosec B608
-    rows = []
-    error = None
-    try:
-        for row in cur.execute(query):
-            rows.append(row)
-    except Exception as e:
-        error = str(e)
-
+    rows = cur.execute(
+        "SELECT id, username, role FROM users WHERE username = ?",
+        (username,),
+    ).fetchall()
     conn.close()
-
-    template = """
-    <h2>Поиск пользователя</h2>
-    <p>Запрос: <code>{{ query }}</code></p>
-    {% if error %}
-      <p style="color:red;">SQL error: {{ error }}</p>
-    {% endif %}
-    {% if rows %}
-      <ul>
-      {% for id, username, role in rows %}
-        <li>{{ id }} – {{ username }} ({{ role }})</li>
-      {% endfor %}
-      </ul>
-    {% else %}
-      <p>Ничего не найдено</p>
-    {% endif %}
-    <p>Попробуйте, например: <code>?username=admin' OR '1'='1</code></p>
-    <a href="/">Назад</a>
-    """
-    return render_template_string(template, query=query, rows=rows, error=error)
+    items = "".join(
+        f"<li>{html.escape(str(i))} – {html.escape(name)} ({html.escape(role)})</li>"
+        for i, name, role in rows
+    )
+    body = items or "<p>Ничего не найдено</p>"
+    return f"<h2>Поиск пользователя</h2><ul>{body}</ul><a href='/'>Назад</a>"
 
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
     if request.method == "GET":
-        form = """
+        return """
         <h2>Логин</h2>
         <form method="post">
           <label>Username: <input type="text" name="username"></label><br>
           <label>Password: <input type="password" name="password"></label><br>
           <button type="submit">Login</button>
         </form>
-        <p>Попробуйте: admin / admin123 или user / user123</p>
         <a href="/">Назад</a>
         """
-        return render_template_string(form)
-
     username = request.form.get("username", "")
     password = request.form.get("password", "")
-
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
-
-    query = f"SELECT id, username, role FROM users WHERE username = '{username}' AND password = '{password}'"  # nosec B608
-    row = cur.execute(query).fetchone()
+    row = cur.execute(
+        "SELECT username, password_hash, role FROM users WHERE username = ?",
+        (username,),
+    ).fetchone()
     conn.close()
-
-    if row:
-        _, uname, role = row
-        resp = make_response(
-            f"<h2>Добро пожаловать, {uname} ({role})!</h2><a href='/'>На главную</a>"
-        )
-
-        resp.set_cookie("user", uname)
-        resp.set_cookie("role", role)
-        return resp
-    else:
-        return render_template_string(
-            "<h2>Неверные учетные данные</h2><a href='/login'>Попробовать снова</a>"
-        )
+    if row and check_password_hash(row[1], password):
+        session["user"] = row[0]
+        session["role"] = row[2]
+        return f"<h2>Добро пожаловать, {html.escape(row[0])}</h2><a href='/'>На главную</a>"
+    return "<h2>Неверные учетные данные</h2><a href='/login'>Попробовать снова</a>", 401
 
 
 @app.route("/profile")
 def profile():
-    username = request.cookies.get("user", "guest")
-    role = request.cookies.get("role", "guest")
-
-    template = """
-    <h2>Профиль пользователя</h2>
-    <p>Имя: {{ username }}</p>
-    <p>Роль: {{ role }}</p>
-    <p>Cookie легко подделать: можно выдать себе роль 'admin'.</p>
-    <a href="/">Назад</a>
-    """
-    return render_template_string(template, username=username, role=role)
+    username = html.escape(session.get("user", "guest"))
+    role = html.escape(session.get("role", "guest"))
+    return (
+        "<h2>Профиль пользователя</h2>"
+        f"<p>Имя: {username}</p><p>Роль: {role}</p><a href='/'>Назад</a>"
+    )
 
 
 @app.route("/admin")
 def admin():
-    role = request.cookies.get("role", "guest")
-    if role != "admin":
-        return (
-            "<h2>Доступ запрещён: вы не admin</h2><p>Попробуйте изменить cookie 'role'.</p><a href='/'>Назад</a>",
-            403,
-        )
-
-    template = """
-    <h2>Admin panel</h2>
-    <p>Секретные настройки приложения (демо).</p>
-    <ul>
-      <li>DEBUG: true</li>
-      <li>FEATURE_FLAG: experimental_mode</li>
-    </ul>
-    <a href="/">Назад</a>
-    """
-    return render_template_string(template)
+    if session.get("role") != "admin":
+        return "<h2>Доступ запрещён</h2><a href='/'>Назад</a>", 403
+    return "<h2>Admin panel</h2><a href='/'>Назад</a>"
 
 
 @app.route("/files/")
 @app.route("/files/<path:subpath>")
 def files(subpath=""):
-    base_dir = os.path.abspath(os.path.dirname(__file__))
-    target_dir = os.path.join(base_dir, "files")
+    abort(404)
 
-    full_path = os.path.join(target_dir, subpath)
 
-    if not os.path.exists(full_path):
-        return "<h2>Путь не найден</h2><a href='/'>Назад</a>", 404
-
-    if os.path.isdir(full_path):
-        entries = os.listdir(full_path)
-        items = "".join(
-            f"<li><a href='/files/{subpath}{'' if subpath.endswith('/') or subpath == '' else '/'}{e}'>{e}</a></li>"
-            for e in entries
-        )
-        html = f"""
-        <h2>Files under /files/{subpath}</h2>
-        <ul>{items}</ul>
-        <p>Пример directory listing без ограничений.</p>
-        <a href="/">Назад</a>
-        """
-        return html
-
-    with open(full_path, "r", encoding="utf-8", errors="ignore") as f:
-        content = f.read()
-    return f"<pre>{content}</pre>"
+class QuietHandler(WSGIRequestHandler):
+    def send_header(self, keyword, value):
+        if keyword.lower() == "server":
+            return
+        super().send_header(keyword, value)
 
 
 if __name__ == "__main__":
     init_db()
-    app.run(host="0.0.0.0", port=8080, debug=True)  # nosec B201,B104
+    app.run(host="0.0.0.0", port=8080, debug=False, request_handler=QuietHandler)

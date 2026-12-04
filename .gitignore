@@ -5,3 +5,4 @@ __pycache__/
 *.db
 dast/reports/
 .env
+lab08_report.md
