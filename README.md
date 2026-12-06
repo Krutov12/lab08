@@ -9,3 +9,13 @@
 Первый прогон ZAP baseline: 0 FAIL, 13 WARN. После правок в `app.py` и `Dockerfile` повторный прогон в отчёте. Отчёты сканера в git не входят.
 
 Образ ZAP: `ghcr.io/zaproxy/zaproxy:stable`, дайджест `sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c`.
+
+## Обвязка
+
+В корне: `LICENSE` (MIT, 2026, Крутов Алексей), `NOTICE`, `SECURITY.md`, `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`.
+
+## Проверка
+
+```bash
+docker compose config
+```
